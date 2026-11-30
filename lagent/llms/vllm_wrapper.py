@@ -1,5 +1,5 @@
 import asyncio
-from typing import List, Union
+from typing import List, Optional, Union
 
 from lagent.llms.base_llm import AsyncBaseLLM, BaseLLM
 from lagent.utils.util import filter_suffix
@@ -29,17 +29,29 @@ class VllmModel(BaseLLM):
                         and so on.
         tp (int): tensor parallel
         vllm_cfg (dict): Other kwargs for vllm model initialization.
+        trust_remote_code (bool): Whether to forward ``trust_remote_code``
+            to vLLM. Defaults to True. Pass False to disable custom Hub code.
+        revision (str, optional): Optional Hub commit hash (or other
+            revision) pinned on load. A commit hash is recommended whenever
+            ``trust_remote_code`` is True. Defaults to None.
     """
 
-    def __init__(self, path: str, tp: int = 1, vllm_cfg=dict(), **kwargs):
+    def __init__(self,
+                 path: str,
+                 tp: int = 1,
+                 vllm_cfg=dict(),
+                 trust_remote_code: bool = True,
+                 revision: Optional[str] = None,
+                 **kwargs):
 
         super().__init__(path=path, **kwargs)
         from vllm import LLM
-        self.model = LLM(
-            model=self.path,
-            trust_remote_code=True,
-            tensor_parallel_size=tp,
-            **vllm_cfg)
+        llm_kwargs = dict(vllm_cfg)
+        llm_kwargs.setdefault('trust_remote_code', trust_remote_code)
+        if revision is not None:
+            llm_kwargs.setdefault('revision', revision)
+        llm_kwargs['tensor_parallel_size'] = tp
+        self.model = LLM(model=self.path, **llm_kwargs)
 
     def generate(self,
                  inputs: Union[str, List[str]],
@@ -101,17 +113,29 @@ class AsyncVllmModel(AsyncBaseLLM):
                         and so on.
         tp (int): tensor parallel
         vllm_cfg (dict): Other kwargs for vllm model initialization.
+        trust_remote_code (bool): Whether to forward ``trust_remote_code``
+            to vLLM. Defaults to True. Pass False to disable custom Hub code.
+        revision (str, optional): Optional Hub commit hash (or other
+            revision) pinned on load. A commit hash is recommended whenever
+            ``trust_remote_code`` is True. Defaults to None.
     """
 
-    def __init__(self, path: str, tp: int = 1, vllm_cfg=dict(), **kwargs):
+    def __init__(self,
+                 path: str,
+                 tp: int = 1,
+                 vllm_cfg=dict(),
+                 trust_remote_code: bool = True,
+                 revision: Optional[str] = None,
+                 **kwargs):
         super().__init__(path=path, **kwargs)
         from vllm import AsyncEngineArgs, AsyncLLMEngine
 
-        engine_args = AsyncEngineArgs(
-            model=self.path,
-            trust_remote_code=True,
-            tensor_parallel_size=tp,
-            **vllm_cfg)
+        engine_kwargs = dict(vllm_cfg)
+        engine_kwargs.setdefault('trust_remote_code', trust_remote_code)
+        if revision is not None:
+            engine_kwargs.setdefault('revision', revision)
+        engine_kwargs['tensor_parallel_size'] = tp
+        engine_args = AsyncEngineArgs(model=self.path, **engine_kwargs)
         self.model = AsyncLLMEngine.from_engine_args(engine_args)
 
     async def generate(self,
