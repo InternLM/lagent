@@ -27,6 +27,14 @@ class HFTransformer(BaseLLM):
         meta_template (Dict, optional): The model's meta prompt
             template if needed, in case the requirement of injecting or
             wrapping of any meta instructions.
+        trust_remote_code (bool): Whether to forward ``trust_remote_code``
+            to Hugging Face ``from_pretrained`` calls. Defaults to True so
+            InternLM and Qwen checkpoints keep loading out of the box.
+            Pass False to disable custom Hub code.
+        revision (str, optional): Optional Hub commit hash (or other
+            revision) pinned on those loads. A commit hash is recommended
+            whenever ``trust_remote_code`` is True. Defaults to None, which
+            keeps the previous unpinned behaviour.
     """
 
     def __init__(self,
@@ -37,12 +45,16 @@ class HFTransformer(BaseLLM):
                  model_kwargs: dict = dict(device_map='auto'),
                  meta_template: Optional[Dict] = None,
                  stop_words_id: Union[List[int], int] = None,
+                 trust_remote_code: bool = True,
+                 revision: Optional[str] = None,
                  **kwargs):
         super().__init__(
             path=path,
             tokenizer_only=tokenizer_only,
             meta_template=meta_template,
             **kwargs)
+        self.trust_remote_code = trust_remote_code
+        self.revision = revision
         if isinstance(stop_words_id, int):
             stop_words_id = [stop_words_id]
         self.gen_params.update(stop_words_id=stop_words_id)
@@ -74,10 +86,14 @@ class HFTransformer(BaseLLM):
     def _load_tokenizer(self, path: str, tokenizer_path: Optional[str],
                         tokenizer_kwargs: dict):
         from transformers import AutoTokenizer
+        tokenizer_init_kwargs = dict(tokenizer_kwargs)
+        tokenizer_init_kwargs.setdefault('trust_remote_code',
+                                         self.trust_remote_code)
+        if self.revision is not None:
+            tokenizer_init_kwargs.setdefault('revision', self.revision)
         self.tokenizer = AutoTokenizer.from_pretrained(
             tokenizer_path if tokenizer_path else path,
-            trust_remote_code=True,
-            **tokenizer_kwargs)
+            **tokenizer_init_kwargs)
 
         if self.tokenizer.pad_token_id is None:
             if self.tokenizer.eos_token is not None:
@@ -87,7 +103,10 @@ class HFTransformer(BaseLLM):
                 self.tokenizer.pad_token = self.tokenizer.eos_token
             else:
                 from transformers.generation import GenerationConfig
-                self.gcfg = GenerationConfig.from_pretrained(path)
+                gcfg_kwargs = dict(trust_remote_code=self.trust_remote_code)
+                if self.revision is not None:
+                    gcfg_kwargs['revision'] = self.revision
+                self.gcfg = GenerationConfig.from_pretrained(path, **gcfg_kwargs)
 
                 if self.gcfg.pad_token_id is not None:
                     logger.warning(
@@ -104,8 +123,12 @@ class HFTransformer(BaseLLM):
         import torch
         from transformers import AutoModel
         model_kwargs.setdefault('torch_dtype', torch.float16)
-        self.model = AutoModel.from_pretrained(
-            path, trust_remote_code=True, **model_kwargs)
+        model_init_kwargs = dict(model_kwargs)
+        model_init_kwargs.setdefault('trust_remote_code',
+                                     self.trust_remote_code)
+        if self.revision is not None:
+            model_init_kwargs.setdefault('revision', self.revision)
+        self.model = AutoModel.from_pretrained(path, **model_init_kwargs)
         self.model.eval()
 
     def tokenize(self, inputs: str):
@@ -296,8 +319,13 @@ class HFTransformerCasualLM(HFTransformer):
         import torch
         from transformers import AutoModelForCausalLM
         model_kwargs.setdefault('torch_dtype', torch.float16)
+        model_init_kwargs = dict(model_kwargs)
+        model_init_kwargs.setdefault('trust_remote_code',
+                                     self.trust_remote_code)
+        if self.revision is not None:
+            model_init_kwargs.setdefault('revision', self.revision)
         self.model = AutoModelForCausalLM.from_pretrained(
-            path, trust_remote_code=True, **model_kwargs)
+            path, **model_init_kwargs)
         self.model.eval()
 
 

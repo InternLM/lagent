@@ -82,6 +82,8 @@ class WebVisitor(AsyncActionMixin, BaseAction):
         sleep_interval: int = 3,
         truncate_browse_response_length: int | None = None,
         tokenizer_path: str | None = None,
+        trust_remote_code: bool = True,
+        revision: str | None = None,
         name: str = 'visit',
     ):
         super().__init__(
@@ -111,9 +113,14 @@ class WebVisitor(AsyncActionMixin, BaseAction):
         self.max_extract_attempts = max_extract_attempts
         self.sleep_interval = sleep_interval
         self.truncate_browse_response_length = truncate_browse_response_length
-        self.tokenizer = (
-            AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True) if tokenizer_path else None
-        )
+        if tokenizer_path:
+            tokenizer_kwargs = dict(trust_remote_code=trust_remote_code)
+            if revision is not None:
+                tokenizer_kwargs['revision'] = revision
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                tokenizer_path, **tokenizer_kwargs)
+        else:
+            self.tokenizer = None
         if self.truncate_browse_response_length is not None and self.tokenizer is None:
             warnings.warn(
                 'truncate_browse_response_length is set but tokenizer_path is not provided. '
