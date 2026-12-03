@@ -959,6 +959,8 @@ class WebBrowser(BaseAction):
                     results = future.result()
                 except _ContextSearchError:
                     self.search_results = None
+                    for pending in future_to_query:
+                        pending.cancel()
                     raise
                 except Exception as exc:
                     warnings.warn(f'{query} generated an exception: {exc}')
