@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from http.client import HTTPSConnection
 from typing import List, Optional, Tuple, Type, Union
+from urllib.parse import unquote, urlsplit
 
 import aiohttp
 import aiohttp.client_exceptions
@@ -325,6 +326,109 @@ class SearxngSearch(BaseSearch):
             raw_results.append((url, content, title))
 
         return self._filter_results(raw_results)
+
+
+_CONTEXT_SEARCH_URL = 'https://api.context.dev/v1/web/search'
+
+
+class _ContextSearchError(Exception):
+    pass
+
+
+class ContextSearch(BaseSearch):
+    """Context.dev search with query-relevant highlights.
+
+    Args:
+        api_key (str): API key, or use the CONTEXT_DEV_API_KEY environment variable.
+        topk (int): Maximum number of search results, between 1 and 100.
+        black_list (List[str]): URL substrings excluded from search results.
+    """
+
+    def __init__(self, api_key: Optional[str] = None, topk: int = 3, black_list: List[str] = None):
+        self.api_key = api_key if api_key is not None else os.getenv('CONTEXT_DEV_API_KEY')
+        super().__init__(topk, black_list or [])
+
+    def search(self, query: str) -> dict:
+        return asyncio.run(self.asearch(query))
+
+    async def asearch(self, query: str) -> dict:
+        if (
+            not isinstance(self.api_key, str)
+            or not self.api_key.strip()
+            or any(ord(char) < 32 or ord(char) > 126 for char in self.api_key)
+        ):
+            raise _ContextSearchError('Set a valid CONTEXT_DEV_API_KEY or api_key.')
+        if not isinstance(query, str) or not query.strip() or not 1 <= len(query) <= 500:
+            raise _ContextSearchError('Context search requires a query of 1 to 500 characters.')
+        if type(self.topk) is not int or not 1 <= self.topk <= 100:
+            raise _ContextSearchError('Context search topk must be an integer between 1 and 100.')
+
+        error = None
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+                async with session.post(
+                    _CONTEXT_SEARCH_URL,
+                    headers={'Authorization': 'Bearer ' + self.api_key},
+                    json={'query': query, 'numResults': self.topk, 'highlightsOptions': {'enabled': True}},
+                    allow_redirects=False,
+                ) as response:
+                    if response.status != 200:
+                        raise _ContextSearchError(f'Context search failed (HTTP {response.status}).')
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(65536):
+                        body.extend(chunk)
+                        if len(body) > 2 * 1024 * 1024:
+                            raise _ContextSearchError('Context search response exceeded the size limit.')
+                    return self._parse_response(json.loads(body))
+        except _ContextSearchError as exc:
+            error = str(exc)
+        except Exception:
+            error = 'Context search request failed or returned invalid data.'
+        raise _ContextSearchError(error)
+
+    def _parse_response(self, response: dict) -> dict:
+        if not isinstance(response, dict) or not isinstance(response.get('results'), list):
+            raise _ContextSearchError('Context search returned invalid results.')
+        if response.get('partial', False) is not False:
+            raise _ContextSearchError('Context search returned an incomplete response.')
+        results = []
+        for item in response['results']:
+            if not isinstance(item, dict) or not isinstance(item.get('title'), str):
+                raise _ContextSearchError('Context search returned an invalid result.')
+            url = item.get('url')
+            if (
+                not isinstance(url, str)
+                or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url)
+                or '\\' in url
+            ):
+                raise _ContextSearchError('Context search returned an invalid URL.')
+            parsed = urlsplit(url)
+            host = unquote(parsed.hostname or '')
+            if (
+                parsed.scheme not in ('http', 'https')
+                or not host
+                or parsed.username is not None
+                or parsed.password is not None
+                or (parsed.port is not None and not 1 <= parsed.port <= 65535)
+                or any(char.isspace() or ord(char) < 32 or ord(char) == 127 or char in '/\\?#@' for char in host)
+            ):
+                raise _ContextSearchError('Context search returned an invalid URL.')
+            description = item.get('description')
+            if description is not None and not isinstance(description, str):
+                raise _ContextSearchError('Context search returned an invalid description.')
+            passages = []
+            highlights = item.get('highlights')
+            if highlights is not None:
+                if not isinstance(highlights, dict) or not isinstance(highlights.get('code'), str):
+                    raise _ContextSearchError('Context search returned invalid highlights.')
+                if highlights['code'] == 'SUCCESS':
+                    passages = highlights.get('highlights')
+                    if not isinstance(passages, list) or any(not isinstance(passage, str) for passage in passages):
+                        raise _ContextSearchError('Context search returned invalid highlights.')
+                    passages = [passage for passage in passages if passage.strip()]
+            snippet = '\n'.join(passages) if passages else 'Search description: ' + (description or '')
+            results.append((url, snippet, item['title']))
+        return self._filter_results(results)
 
 
 class BraveSearch(BaseSearch):
@@ -853,6 +957,9 @@ class WebBrowser(BaseAction):
                 query = future_to_query[future]
                 try:
                     results = future.result()
+                except _ContextSearchError:
+                    self.search_results = None
+                    raise
                 except Exception as exc:
                     warnings.warn(f'{query} generated an exception: {exc}')
                 else:
@@ -924,18 +1031,28 @@ class AsyncWebBrowser(AsyncActionMixin, WebBrowser):
             task = asyncio.create_task(self.searcher.asearch(q))
             task.query = q
             tasks.append(task)
-        async for future in async_as_completed(tasks):
-            query = future.query
-            try:
-                results = await future
-            except Exception as exc:
-                warnings.warn(f'{query} generated an exception: {exc}')
-            else:
-                for result in results.values():
-                    if result['url'] not in search_results:
-                        search_results[result['url']] = result
-                    else:
-                        search_results[result['url']]['summ'] += f"\n{result['summ']}"
+        try:
+            async for future in async_as_completed(tasks):
+                query = future.query
+                try:
+                    results = await future
+                except _ContextSearchError:
+                    raise
+                except Exception as exc:
+                    warnings.warn(f'{query} generated an exception: {exc}')
+                else:
+                    for result in results.values():
+                        if result['url'] not in search_results:
+                            search_results[result['url']] = result
+                        else:
+                            search_results[result['url']]['summ'] += f"\n{result['summ']}"
+        except (_ContextSearchError, asyncio.CancelledError):
+            if isinstance(self.searcher, ContextSearch):
+                self.search_results = None
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
         self.search_results = {idx: result for idx, result in enumerate(search_results.values())}
         return self.search_results
