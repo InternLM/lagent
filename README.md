@@ -289,6 +289,14 @@ from lagent.actions import ActionExecutor, AsyncActionExecutor, WebBrowser, Asyn
 from lagent.agents import Agent, AsyncAgent, AgentForInternLM, AsyncAgentForInternLM
 ```
 
+`WebBrowser` and `AsyncWebBrowser` also support optional [Context.dev](https://docs.context.dev/api-reference/web-scraping/search) search:
+
+```python
+browser = WebBrowser('ContextSearch', topk=3)  # reads CONTEXT_DEV_API_KEY
+```
+
+Set `CONTEXT_DEV_API_KEY` or pass `api_key` when constructing the browser. Search requests include query-relevant highlights; when a page has no highlights, the result is labelled as a search description. Requests use Context API credits. Other providers and the default searcher are unchanged.
+
 ______________________________________________________________________
 
 ## Practice
