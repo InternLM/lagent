@@ -26,6 +26,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 from typing import Callable, Dict, List, Optional
 
 from .base import AsyncExternalAgent
@@ -115,6 +116,7 @@ class ClaudeCodeAdapter(AsyncExternalAgent):
         self.extra_flags = extra_flags or []
         self.max_output_chars = max_output_chars
         self._call_count = 0
+        self.last_result_subtype: Optional[str] = None
 
         if parse_output:
             self.parse_output = parse_output
@@ -149,6 +151,7 @@ class ClaudeCodeAdapter(AsyncExternalAgent):
         return ' '.join(cmd_parts)
 
     async def run_external_async(self, task: str, **kwargs) -> str:
+        self.last_result_subtype = None
         cmd = self._build_command(task)
         env = self._build_env()
 
@@ -158,6 +161,7 @@ class ClaudeCodeAdapter(AsyncExternalAgent):
             stderr=asyncio.subprocess.PIPE,
             cwd=self.working_dir,
             env=env,
+            start_new_session=True,
         )
 
         try:
@@ -165,15 +169,30 @@ class ClaudeCodeAdapter(AsyncExternalAgent):
                 process.communicate(),
                 timeout=self.timeout,
             )
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
+        except (asyncio.TimeoutError, asyncio.CancelledError) as error:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.communicate()
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise TimeoutError(
                 f"Claude Code timed out after {self.timeout}s"
             )
 
         stdout = stdout_bytes.decode('utf-8', errors='replace')
         stderr = stderr_bytes.decode('utf-8', errors='replace')
+
+        if self.output_format == 'json':
+            try:
+                result = json.loads(stdout)
+            except json.JSONDecodeError:
+                result = None
+            if isinstance(result, dict) and result.get('type') == 'result':
+                subtype = result.get('subtype')
+                if isinstance(subtype, str):
+                    self.last_result_subtype = subtype
 
         if process.returncode != 0:
             raise RuntimeError(
