@@ -17,6 +17,34 @@ from requests.exceptions import ProxyError
 from .base_api import AsyncBaseAPILLM, BaseAPILLM
 
 
+def _build_client(key: str, proxies: Optional[Dict] = None):
+    """Create the ``AsyncAnthropic`` client for one key.
+
+    anthropic>=0.41 removed the client's ``proxies`` argument, so a proxy is set on the HTTP
+    client instead. As in GPTAPI, the https entry of ``proxies`` wins over the http one.
+    """
+    import anthropic
+
+    proxies = proxies or {}
+    proxy = proxies.get('https', proxies.get('http'))
+    http_client = anthropic.DefaultAsyncHttpxClient(proxy=proxy) if proxy else None
+    return anthropic.AsyncAnthropic(api_key=key, http_client=http_client)
+
+
+def _pop_sampling_params(gen_params: dict) -> dict:
+    """Remove temperature, top_p and top_k from ``gen_params`` and return the ones that are set.
+
+    anthropic>=1.0 no longer takes them as keyword arguments of ``messages.create``, so they are
+    sent through ``extra_body``, which reaches the request body on every SDK version.
+    """
+    sampling = {}
+    for name in ('temperature', 'top_p', 'top_k'):
+        value = gen_params.pop(name, NOT_GIVEN)
+        if value is not NOT_GIVEN:
+            sampling[name] = value
+    return sampling
+
+
 class ClaudeAPI(BaseAPILLM):
 
     is_api: bool = True
@@ -52,14 +80,14 @@ class ClaudeAPI(BaseAPILLM):
             repetition_penalty=repetition_penalty,
             stop_words=stop_words,
         )
-        import anthropic
+
         key = os.getenv('Claude_API_KEY') if key == 'ENV' else key
 
         if isinstance(key, str):
             self.keys = [key]
         else:
             self.keys = list(set(key))
-        self.clients = {key: anthropic.AsyncAnthropic(proxies=proxies, api_key=key) for key in self.keys}
+        self.clients = {key: _build_client(key, proxies) for key in self.keys}
 
         # record invalid keys and skip them when requesting API
         # - keys have insufficient_quota
@@ -141,7 +169,10 @@ class ClaudeAPI(BaseAPILLM):
             system = system['content']
         for message in messages:
             message.pop('name', None)
+        sampling = _pop_sampling_params(gen_params)
         data = {'model': model_type, 'messages': messages, **gen_params}
+        if sampling:
+            data['extra_body'] = sampling
         if system:
             data['system'] = system
         return data
@@ -156,6 +187,8 @@ class ClaudeAPI(BaseAPILLM):
         Returns:
             str: The generated string.
         """
+        import anthropic  # the except clauses below use it; the module does not import it at load time
+
         assert isinstance(messages, list)
 
         data = self.generate_request_data(model_type=self.model_type, messages=messages, gen_params=gen_params)
@@ -258,7 +291,7 @@ class AsyncClaudeAPI(AsyncBaseAPILLM):
             self.keys = [key]
         else:
             self.keys = list(set(key))
-        self.clients = {key: anthropic.AsyncAnthropic(proxies=proxies, api_key=key) for key in self.keys}
+        self.clients = {key: _build_client(key, proxies) for key in self.keys}
 
         # record invalid keys and skip them when requesting API
         # - keys have insufficient_quota
@@ -325,7 +358,10 @@ class AsyncClaudeAPI(AsyncBaseAPILLM):
             system = system['content']
         for message in messages:
             message.pop('name', None)
+        sampling = _pop_sampling_params(gen_params)
         data = {'model': model_type, 'messages': messages, **gen_params}
+        if sampling:
+            data['extra_body'] = sampling
         if system:
             data['system'] = system
         return data
@@ -340,6 +376,8 @@ class AsyncClaudeAPI(AsyncBaseAPILLM):
         Returns:
             str: The generated string.
         """
+        import anthropic  # the except clauses below use it; the module does not import it at load time
+
         assert isinstance(messages, list)
         messages = self.template_parser(messages)
         data = self.generate_request_data(model_type=self.model_type, messages=messages, gen_params=gen_params)
