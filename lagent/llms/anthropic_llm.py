@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import warnings
 from typing import Dict, List, Optional, Union, TYPE_CHECKING
 
 
@@ -32,17 +33,31 @@ def _build_client(key: str, proxies: Optional[Dict] = None):
 
 
 def _pop_sampling_params(gen_params: dict) -> dict:
-    """Remove temperature, top_p and top_k from ``gen_params`` and return the ones that are set.
-
-    anthropic>=1.0 no longer takes them as keyword arguments of ``messages.create``, so they are
-    sent through ``extra_body``, which reaches the request body on every SDK version.
-    """
+    """Remove temperature, top_p and top_k from ``gen_params`` and return the ones that are set."""
     sampling = {}
     for name in ('temperature', 'top_p', 'top_k'):
         value = gen_params.pop(name, NOT_GIVEN)
         if value is not NOT_GIVEN:
             sampling[name] = value
     return sampling
+
+
+def _add_sampling_params(data: dict, sampling: dict, clients) -> None:
+    """Put the sampling parameters in the request, where the API version accepts them.
+
+    anthropic>=1.0 no longer takes them as keyword arguments of ``messages.create``, so they go
+    through ``extra_body``. anthropic>=2.0 sends ``anthropic-version: 2026-10-21``, on which the API
+    rejects all three on every model, so with those clients they are left out.
+    """
+    if not sampling:
+        return
+    if all(c.default_headers.get('anthropic-version', '2023-06-01') < '2026-10-21' for c in clients):
+        data['extra_body'] = sampling
+    else:
+        warnings.warn(
+            f'{", ".join(sorted(sampling))} not sent: API version 2026-10-21 (anthropic>=2.0) rejects them',
+            stacklevel=3,
+        )
 
 
 class ClaudeAPI(BaseAPILLM):
@@ -171,8 +186,7 @@ class ClaudeAPI(BaseAPILLM):
             message.pop('name', None)
         sampling = _pop_sampling_params(gen_params)
         data = {'model': model_type, 'messages': messages, **gen_params}
-        if sampling:
-            data['extra_body'] = sampling
+        _add_sampling_params(data, sampling, self.clients.values())
         if system:
             data['system'] = system
         return data
@@ -360,8 +374,7 @@ class AsyncClaudeAPI(AsyncBaseAPILLM):
             message.pop('name', None)
         sampling = _pop_sampling_params(gen_params)
         data = {'model': model_type, 'messages': messages, **gen_params}
-        if sampling:
-            data['extra_body'] = sampling
+        _add_sampling_params(data, sampling, self.clients.values())
         if system:
             data['system'] = system
         return data
