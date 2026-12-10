@@ -212,6 +212,83 @@ def _canonical_msg(msg: Any) -> tuple:
     return tuple(key)
 
 
+def _encode_sse(protocol: str, reply: dict[str, Any]) -> bytes:
+    """Encode a settled non-stream reply into standard SSE frames."""
+    frames: list[str] = []
+
+    def emit(payload: dict[str, Any], event: str | None = None) -> None:
+        prefix = f"event: {event}\n" if event else ""
+        frames.append(prefix + "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n")
+
+    if protocol == 'chat':
+        common = {
+            'id': reply['id'],
+            'object': 'chat.completion.chunk',
+            'model': reply.get('model', ''),
+            'created': reply.get('created', 0),
+        }
+        for index, choice in enumerate(reply['choices']):
+            message = dict(choice['message'])
+            if message.get('tool_calls'):
+                message['tool_calls'] = [{**tool, 'index': i} for i, tool in enumerate(message['tool_calls'])]
+            emit({**common, 'choices': [{'index': index, 'delta': message, 'finish_reason': None}]})
+            emit(
+                {
+                    **common,
+                    'choices': [{'index': index, 'delta': {}, 'finish_reason': choice['finish_reason']}],
+                    **({'usage': reply['usage']} if reply.get('usage') else {}),
+                }
+            )
+        frames.append('data: [DONE]\n\n')
+    elif protocol == 'anthropic':
+        message = {
+            **reply,
+            'content': [],
+            'stop_reason': None,
+            'stop_sequence': None,
+            'usage': {**reply.get('usage', {}), 'output_tokens': 0},
+        }
+        emit({'type': 'message_start', 'message': message}, 'message_start')
+        for index, block in enumerate(reply['content']):
+            kind = block['type']
+            if kind == 'text':
+                start, delta = {'type': 'text', 'text': ''}, {'type': 'text_delta', 'text': block['text']}
+            elif kind == 'tool_use':
+                start = {**block, 'input': {}}
+                delta = {'type': 'input_json_delta', 'partial_json': json.dumps(block['input'])}
+            elif kind == 'thinking':
+                start, delta = (
+                    {'type': 'thinking', 'thinking': ''},
+                    {'type': 'thinking_delta', 'thinking': block['thinking']},
+                )
+            else:
+                raise ValueError(f"Unsupported Anthropic content block: {kind}")
+            emit({'type': 'content_block_start', 'index': index, 'content_block': start}, 'content_block_start')
+            emit({'type': 'content_block_delta', 'index': index, 'delta': delta}, 'content_block_delta')
+            if kind == 'thinking' and block.get('signature'):
+                emit(
+                    {
+                        'type': 'content_block_delta',
+                        'index': index,
+                        'delta': {'type': 'signature_delta', 'signature': block['signature']},
+                    },
+                    'content_block_delta',
+                )
+            emit({'type': 'content_block_stop', 'index': index}, 'content_block_stop')
+        emit(
+            {
+                'type': 'message_delta',
+                'delta': {'stop_reason': reply['stop_reason'], 'stop_sequence': reply.get('stop_sequence')},
+                'usage': {'output_tokens': reply.get('usage', {}).get('output_tokens', 0)},
+            },
+            'message_delta',
+        )
+        emit({'type': 'message_stop'}, 'message_stop')
+    else:
+        raise ValueError(f"Unsupported streaming protocol: {protocol}")
+    return ''.join(frames).encode('utf-8')
+
+
 def _anthropic_response_to_assistant_message(response: dict[str, Any]) -> dict[str, Any]:
     content_blocks: list[dict[str, Any]] = response.get('content') or []
 
@@ -410,7 +487,9 @@ class SessionClient:
             pass
 
         # 2. Inject session_id into request body
+        client_wants_stream = False
         if is_generation and isinstance(request_data, dict):
+            client_wants_stream = bool(request_data.get('stream'))
             request_data.update(self.extra_body)
             request_data['session_id'] = self.session_id
             if is_anthropic:
@@ -600,6 +679,27 @@ class SessionClient:
             logger.debug(
                 f"Updated messages for session {self.session_id}: {len(self._records[self.session_id])} traces total"
             )
+
+        if client_wants_stream and not is_stream and response.status == 200 and isinstance(response_data, dict):
+            if (
+                is_anthropic
+                and response_data.get('type') == 'message'
+                and isinstance(response_data.get('content'), list)
+                and response_data.get('stop_reason') is not None
+            ):
+                return web.Response(
+                    status=200,
+                    headers={'Cache-Control': 'no-cache'},
+                    content_type='text/event-stream',
+                    body=_encode_sse('anthropic', response_data),
+                )
+            if not is_anthropic and not is_responses and isinstance(response_data.get('choices'), list):
+                return web.Response(
+                    status=200,
+                    headers={'Cache-Control': 'no-cache'},
+                    content_type='text/event-stream',
+                    body=_encode_sse('chat', response_data),
+                )
         return response
 
     def _build_anthropic_record(self, request_data, response_data):
