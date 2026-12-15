@@ -118,7 +118,7 @@ class Agent:
             super().__setattr__('_agents', _agents)
         super().__setattr__(__name, __value)
 
-    def state_dict(self, session_id=None, prefix='', destination=None) -> Dict:
+    def state_dict(self, session_id=0, prefix='', destination=None) -> Dict:
         if destination is None:
             destination = {}
         if self.memory is not None:
@@ -133,7 +133,7 @@ class Agent:
         return destination
 
     def load_state_dict(self, state_dict: Dict, session_id=0):
-        _state_dict = self.state_dict()
+        _state_dict = self.state_dict(session_id=session_id)
         missing_keys = set(_state_dict) - set(state_dict)
         if missing_keys:
             raise KeyError(f'Missing keys: {missing_keys}')
