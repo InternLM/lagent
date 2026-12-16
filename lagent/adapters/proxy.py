@@ -29,12 +29,17 @@ Usage::
     await proxy.stop()
 """
 
+import asyncio
 import copy
 import json
 import os
+import random
 import re
+import time
 import uuid
+import zlib
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -45,6 +50,8 @@ from lagent.utils import ctx_session_id, get_logger
 
 logger = get_logger(__name__, 'info')
 
+_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+
 _ENDPOINT_ANTHROPIC_MESSAGES = 'anthropic_messages'
 _ENDPOINT_OPENAI_CHAT_COMPLETIONS = 'openai_chat_completions'
 _ENDPOINT_OPENAI_RESPONSES = 'openai_responses'
@@ -53,6 +60,14 @@ _ENDPOINT_OPENAI_RESPONSES = 'openai_responses'
 def _normalize_path(req_path: str) -> str:
     """Return a leading-slash path without a query string."""
     return '/' + req_path.split('?', 1)[0].lstrip('/')
+
+
+def _retry_after_seconds(value: Any) -> Optional[float]:
+    """Parse a Retry-After header (seconds form only) into a float."""
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def _classify_generation_endpoint(method: str, req_path: str) -> Optional[str]:
@@ -398,6 +413,7 @@ class SessionClient:
         forward_timeout: Forwarding timeout. None uses ClientTimeout(total=None),
             leaving total, connection and socket-read deadlines unset.
         stream_timeout: Optional streaming override; None inherits forward_timeout.
+        request_timeout: Total generation-request timeout in seconds, including retries.
     """
 
     def __init__(
@@ -410,6 +426,15 @@ class SessionClient:
         http_proxy: Optional[str] = None,
         forward_timeout: Optional[aiohttp.ClientTimeout] = None,
         stream_timeout: Optional[aiohttp.ClientTimeout] = None,
+        request_capture_path: Optional[str] = None,
+        retry_statuses: Optional[Any] = None,
+        retry_max_attempts: int = 1,
+        retry_backoff_base: float = 10.0,
+        retry_backoff_max: float = 60.0,
+        retry_jitter: float = 0.25,
+        session_id_mode: str = "string",
+        anthropic_provider: Optional[str] = "anthropic",
+        request_timeout: Optional[float] = None,
     ):
         self.real_api_key = real_api_key
         self.real_base_url = real_base_url.rstrip('/')
@@ -418,6 +443,23 @@ class SessionClient:
         # Long generations can exceed aiohttp's default 300s total timeout.
         self.forward_timeout = forward_timeout if forward_timeout is not None else aiohttp.ClientTimeout(total=None)
         self.stream_timeout = stream_timeout
+        self.request_timeout = request_timeout
+        # Bounded retry for transient upstream failures (gateway 5xx / socket
+        # errors). Defaults to a single attempt so existing callers are unchanged.
+        self.retry_statuses = frozenset(retry_statuses or (429, 500, 502, 503, 504))
+        self.retry_max_attempts = max(1, int(retry_max_attempts))
+        self.retry_backoff_base = max(0.0, float(retry_backoff_base))
+        self.retry_backoff_max = max(self.retry_backoff_base, float(retry_backoff_max))
+        self.retry_jitter = max(0.0, float(retry_jitter))
+        # lmdeploy validates session_id as int; Sage expects the opaque string.
+        self.session_id_mode = str(session_id_mode).lower()
+        # Upstream routing hint for native /v1/messages gateways. Sage's gateway
+        # needs "provider": "anthropic" in the body; the self-hosted routed proxy
+        # instead treats it as a backend selector and then rejects the request
+        # ("Missing required header: anthropic-version"). Set to None/"none" to omit.
+        _provider = str(anthropic_provider).strip() if anthropic_provider is not None else ""
+        self.anthropic_provider = _provider if _provider and _provider.lower() != "none" else None
+        self.request_capture_path = Path(request_capture_path) if request_capture_path else None
         self.session_id = session_id or ctx_session_id.get() or os.getenv('XTUNER_SESSION_ID') or str(uuid.uuid4().int)
         self.extra_body = extra_body or {}
         self._records: Dict[str, List[Dict[str, list]]] = defaultdict(list)
@@ -448,9 +490,10 @@ class SessionClient:
         """Start the proxy HTTP server."""
         if self.is_running:
             return
-        self._app = web.Application()
+        # Long-context JSON requests can exceed aiohttp's default 1 MiB.
+        self._app = web.Application(client_max_size=_MAX_REQUEST_BODY_BYTES)
         # Catch-all route to proxy any path
-        self._app.router.add_route('*', '/{path:.*}', self._handle_request)
+        self._app.router.add_route('*', '/{path:.*}', self._dispatch_request)
         self._runner = web.AppRunner(self._app)
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, '127.0.0.1', self.port)
@@ -469,8 +512,24 @@ class SessionClient:
         self._app = None
         logger.info('LLM proxy stopped')
 
+    def _retry_delay(self, attempt: int, retry_after: Optional[float] = None) -> float:
+        """Exponential backoff (capped, jittered) for retry ``attempt`` (1-based)."""
+        delay = min(self.retry_backoff_max, self.retry_backoff_base * (2 ** (attempt - 1)))
+        if retry_after is not None:
+            delay = max(delay, min(self.retry_backoff_max, retry_after))
+        if self.retry_jitter:
+            delay += random.uniform(0.0, self.retry_jitter * delay)
+        return delay
+
+    async def _dispatch_request(self, request: web.Request) -> web.StreamResponse:
+        if self.request_timeout is not None and _classify_generation_endpoint(request.method, request.path):
+            return await asyncio.wait_for(self._handle_request(request), timeout=self.request_timeout)
+        return await self._handle_request(request)
+
     async def _handle_request(self, request: web.Request) -> web.Response:
         """Proxy handler: extract session, forward, record, return."""
+        request_started = time.perf_counter()
+        request_timestamp = time.time()
         req_path = request.match_info['path']
         endpoint = _classify_generation_endpoint(request.method, req_path)
         is_generation = endpoint is not None
@@ -479,7 +538,15 @@ class SessionClient:
         is_responses = endpoint == _ENDPOINT_OPENAI_RESPONSES
 
         # 1. Read request body
-        request_body = await request.read()
+        try:
+            request_body = await request.read()
+        except web.HTTPRequestEntityTooLarge:
+            logger.warning(
+                "SessionClient rejected request body: content_length=%s limit_bytes=%s",
+                request.content_length,
+                _MAX_REQUEST_BODY_BYTES,
+            )
+            raise
         request_data = None
         try:
             request_data = json.loads(request_body) if request_body else None
@@ -491,9 +558,18 @@ class SessionClient:
         if is_generation and isinstance(request_data, dict):
             client_wants_stream = bool(request_data.get('stream'))
             request_data.update(self.extra_body)
-            request_data['session_id'] = self.session_id
+            if self.session_id_mode == 'int':
+                request_data['session_id'] = zlib.crc32(self.session_id.encode()) & 0x7FFFFFFF
+            elif self.session_id_mode == 'none':
+                request_data.pop('session_id', None)
+            else:
+                request_data['session_id'] = self.session_id
             if is_anthropic:
-                request_data['provider'] = 'anthropic'
+                if self.anthropic_provider is not None:
+                    request_data['provider'] = self.anthropic_provider
+                else:
+                    # A stale hint from the caller (or an earlier retry) is fatal here.
+                    request_data.pop('provider', None)
                 # Drop SDK-injected beta flags the upstream (e.g. Bedrock) rejects;
                 # keep only the allowlist (see _FORWARD_ANTHROPIC_BETAS).
                 betas = request_data.get('anthropic_beta')
@@ -552,56 +628,155 @@ class SessionClient:
 
         is_stream = provider_request_data.get('stream', False) if provider_request_data else False
 
-        timeout = self.stream_timeout if is_stream and self.stream_timeout is not None else self.forward_timeout
-        async with aiohttp.ClientSession(timeout=timeout) as client:
-            async with client.request(
-                method=request.method,
-                url=target_url,
-                headers=forward_headers,
-                data=request_body,
-                proxy=self.http_proxy,
-            ) as resp:
-                if is_stream:
-                    # Stream response: collect chunks, forward as-is.
-                    # If the downstream client disconnects mid-stream (e.g. an
-                    # AsyncAPIClient bails out on a finish_reason=='error' chunk
-                    # after the prompt overflowed the session), keep draining
-                    # the upstream so the trace is still recorded in full.
-                    response_chunks = []
-                    response = web.StreamResponse(
-                        status=resp.status,
-                        headers={
-                            k: v
-                            for k, v in resp.headers.items()
-                            if k.lower() not in ('transfer-encoding', 'content-length', 'content-encoding')
-                        },
-                    )
-                    await response.prepare(request)
-                    client_alive = True
-                    async for chunk in resp.content.iter_any():
-                        response_chunks.append(chunk)
-                        if client_alive:
-                            try:
-                                await response.write(chunk)
-                            except (ConnectionError, aiohttp.ClientConnectionResetError):
-                                client_alive = False
-                    if client_alive:
-                        try:
-                            await response.write_eof()
-                        except (ConnectionError, aiohttp.ClientConnectionResetError):
-                            pass
-                    raw_response = b''.join(response_chunks)
+        def capture_phase(phase, **fields):
+            if not is_generation or self.request_capture_path is None:
+                return
+            row = {
+                'request_id': request_id,
+                'elapsed_seconds': time.perf_counter() - request_started,
+                'path': path,
+                'phase': phase,
+                **fields,
+            }
+            self.request_capture_path.parent.mkdir(parents=True, exist_ok=True)
+            progress = self.request_capture_path.with_suffix('.progress.jsonl')
+            with progress.open('a', encoding='utf-8') as capture:
+                capture.write(json.dumps(row) + '\n')
+
+        request_id = uuid.uuid4().hex if is_generation and self.request_capture_path else None
+        capture_phase('forwarding', stream=is_stream, request_bytes=len(request_body))
+        raw_response = b''
+        response = None
+        response_status = None
+        downstream_started = False
+        attempt = 0
+        while True:
+            attempt += 1
+            retry_reason = None
+            retry_after = None
+            retry_status = None
+            try:
+                timeout = self.stream_timeout if is_stream and self.stream_timeout is not None else self.forward_timeout
+                async with aiohttp.ClientSession(timeout=timeout) as client:
+                    async with client.request(
+                        method=request.method,
+                        url=target_url,
+                        headers=forward_headers,
+                        data=request_body,
+                        proxy=self.http_proxy,
+                    ) as resp:
+                        capture_phase("upstream_headers", status=resp.status, attempt=attempt)
+                        retryable_status = (
+                            is_generation
+                            and attempt < self.retry_max_attempts
+                            and resp.status in self.retry_statuses
+                            and not downstream_started
+                        )
+                        if retryable_status:
+                            error_body = await resp.read()
+                            retry_status = resp.status
+                            retry_reason = "status %s: %s" % (
+                                resp.status, error_body[:200].decode('utf-8', errors='replace'))
+                            retry_after = _retry_after_seconds(resp.headers.get('Retry-After'))
+                        else:
+                            if is_stream:
+                                # Stream response: collect chunks, forward as-is.
+                                # If the downstream client disconnects mid-stream (e.g. an
+                                # AsyncAPIClient bails out on a finish_reason=='error' chunk
+                                # after the prompt overflowed the session), keep draining
+                                # the upstream so the trace is still recorded in full.
+                                response_chunks = []
+                                response = web.StreamResponse(
+                                    status=resp.status,
+                                    headers={
+                                        k: v
+                                        for k, v in resp.headers.items()
+                                        if k.lower() not in ('transfer-encoding', 'content-length', 'content-encoding')
+                                    },
+                                )
+                                await response.prepare(request)
+                                downstream_started = True
+                                client_alive = True
+                                async for chunk in resp.content.iter_any():
+                                    if not response_chunks:
+                                        capture_phase("upstream_first_chunk")
+                                    response_chunks.append(chunk)
+                                    if client_alive:
+                                        try:
+                                            await response.write(chunk)
+                                        except (ConnectionError, aiohttp.ClientConnectionResetError):
+                                            client_alive = False
+                                if client_alive:
+                                    try:
+                                        await response.write_eof()
+                                    except (ConnectionError, aiohttp.ClientConnectionResetError):
+                                        pass
+                                raw_response = b''.join(response_chunks)
+                            else:
+                                raw_response = await resp.read()
+                                response = web.Response(
+                                    status=resp.status,
+                                    headers={
+                                        k: v
+                                        for k, v in resp.headers.items()
+                                        if k.lower() not in ('transfer-encoding', 'content-length', 'content-encoding')
+                                    },
+                                    body=raw_response,
+                                )
+                            response_status = resp.status
+                            break
+            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+                if (
+                    is_generation
+                    and attempt < self.retry_max_attempts
+                    and not downstream_started
+                    and not isinstance(error, asyncio.CancelledError)
+                ):
+                    retry_reason = '%s: %s' % (type(error).__name__, error)
                 else:
-                    raw_response = await resp.read()
-                    response = web.Response(
-                        status=resp.status,
-                        headers={
-                            k: v
-                            for k, v in resp.headers.items()
-                            if k.lower() not in ('transfer-encoding', 'content-length', 'content-encoding')
-                        },
-                        body=raw_response,
-                    )
+                    capture_phase('forward_error', error_type=type(error).__name__, attempt=attempt)
+                    raise
+            except (Exception, asyncio.CancelledError) as error:
+                capture_phase('forward_error', error_type=type(error).__name__, attempt=attempt)
+                raise
+
+            # Transient failure: back off outside the upstream connection, then retry.
+            delay = self._retry_delay(attempt, retry_after)
+            capture_phase(
+                'forward_retry',
+                attempt=attempt,
+                status=retry_status,
+                reason=retry_reason,
+                sleep_seconds=round(delay, 3),
+            )
+            logger.warning(
+                "LLM proxy retrying %s (attempt %d/%d) after %s in %.1fs",
+                path, attempt, self.retry_max_attempts, retry_reason, delay,
+            )
+            await asyncio.sleep(delay)
+        capture_phase('forward_complete', status=response_status, attempts=attempt)
+
+        if is_generation and self.request_capture_path:
+            request_capture = {
+                'request_id': request_id,
+                'timestamp': request_timestamp,
+                'duration_seconds': time.perf_counter() - request_started,
+                'method': request.method,
+                'path': '/' + req_path,
+                'session_id': self.session_id,
+                'request': request_body.decode('utf-8', errors='replace'),
+                'status': response_status,
+                'response': raw_response.decode('utf-8', errors='replace'),
+            }
+            try:
+                parsed_response = json.loads(raw_response)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                parsed_response = None
+            if isinstance(parsed_response, dict):
+                request_capture['usage'] = parsed_response.get('usage')
+            self.request_capture_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.request_capture_path.open('a', encoding='utf-8') as capture:
+                capture.write(json.dumps(request_capture, ensure_ascii=False) + '\n')
 
         # Non-generation endpoints are proxied without being interpreted as an
         # assistant turn or entering the trajectory recorder.
