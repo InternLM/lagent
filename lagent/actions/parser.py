@@ -94,10 +94,11 @@ class JsonParser(BaseParser):
                      name: str = 'run') -> dict:
         if not isinstance(inputs, dict):
             try:
-                match = re.search(r'^\s*(```json\n)?(.*)\n```\s*$', inputs,
-                                  re.S)
+                match = re.search(
+                    r'^\s*```(?:json)?\s*\n?(.*?)\s*```\s*$', inputs,
+                    re.S | re.I)
                 if match:
-                    inputs = match.group(2).strip()
+                    inputs = match.group(1).strip()
                 inputs = json.loads(inputs)
             except json.JSONDecodeError as exc:
                 raise ParseError(f'invalid json format: {inputs}') from exc
@@ -131,6 +132,11 @@ class TupleParser(BaseParser):
                 inputs = literal_eval(inputs)
             except Exception as exc:
                 raise ParseError(f'invalid tuple format: {inputs}') from exc
+        if not isinstance(inputs, tuple):
+            # A quoted string or a dict would otherwise be iterated item by
+            # item and silently mapped onto the parameters, and a number
+            # would crash on len() instead of raising ParseError.
+            raise ParseError(f'invalid tuple format: {inputs}')
         if len(inputs) < len(self._api2required[name]):
             raise ParseError(
                 f'API takes {len(self._api2required[name])} required positional '
