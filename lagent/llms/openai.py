@@ -216,16 +216,14 @@ class GPTAPI(BaseAPILLM):
             except requests.ConnectionError:
                 errmsg = 'Got connection error ' + str(traceback.format_exc())
                 self.logger.error(errmsg)
-                continue
             except requests.JSONDecodeError:
                 errmsg = 'JsonDecode error, got ' + str(raw_response.content)
                 self.logger.error(errmsg)
-                continue
             except KeyError:
                 if 'error' in response:
                     if response['error']['code'] == 'rate_limit_exceeded':
-                        time.sleep(1)
-                        continue
+                        if max_num_retries + 1 < self.retry:
+                            time.sleep(1)
                     elif response['error']['code'] == 'insufficient_quota':
                         self.invalid_keys.add(key)
                         self.logger.warn(f'insufficient_quota key: {key}')
@@ -322,16 +320,14 @@ class GPTAPI(BaseAPILLM):
             except requests.ConnectionError:
                 errmsg = 'Got connection error ' + str(traceback.format_exc())
                 self.logger.error(errmsg)
-                continue
             except requests.JSONDecodeError:
                 errmsg = 'JsonDecode error, got ' + str(raw_response.content)
                 self.logger.error(errmsg)
-                continue
             except KeyError:
                 if 'error' in response:
                     if response['error']['code'] == 'rate_limit_exceeded':
-                        time.sleep(1)
-                        continue
+                        if max_num_retries + 1 < self.retry:
+                            time.sleep(1)
                     elif response['error']['code'] == 'insufficient_quota':
                         self.invalid_keys.add(key)
                         self.logger.warn(f'insufficient_quota key: {key}')
@@ -607,20 +603,17 @@ class AsyncGPTAPI(AsyncBaseAPILLM):
             except aiohttp.ClientConnectionError:
                 errmsg = 'Got connection error ' + str(traceback.format_exc())
                 self.logger.error(errmsg)
-                continue
             except aiohttp.ClientResponseError as e:
                 errmsg = 'Response error, got ' + str(e)
                 self.logger.error(errmsg)
-                continue
             except json.JSONDecodeError:
                 errmsg = 'JsonDecode error, got ' + (await resp.text(errors='replace'))
                 self.logger.error(errmsg)
-                continue
             except KeyError:
                 if 'error' in response:
                     if response['error']['code'] == 'rate_limit_exceeded':
-                        time.sleep(1)
-                        continue
+                        if max_num_retries + 1 < self.retry:
+                            await asyncio.sleep(1)
                     elif response['error']['code'] == 'insufficient_quota':
                         self.invalid_keys.add(key)
                         self.logger.warn(f'insufficient_quota key: {key}')
@@ -720,16 +713,14 @@ class AsyncGPTAPI(AsyncBaseAPILLM):
             except aiohttp.ClientConnectionError:
                 errmsg = 'Got connection error ' + str(traceback.format_exc())
                 self.logger.error(errmsg)
-                continue
             except aiohttp.ClientResponseError as e:
                 errmsg = 'Response error, got ' + str(e)
                 self.logger.error(errmsg)
-                continue
             except KeyError:
                 if 'error' in response:
                     if response['error']['code'] == 'rate_limit_exceeded':
-                        time.sleep(1)
-                        continue
+                        if max_num_retries + 1 < self.retry:
+                            await asyncio.sleep(1)
                     elif response['error']['code'] == 'insufficient_quota':
                         self.invalid_keys.add(key)
                         self.logger.warn(f'insufficient_quota key: {key}')
