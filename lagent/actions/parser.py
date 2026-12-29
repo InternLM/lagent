@@ -128,9 +128,12 @@ class TupleParser(BaseParser):
                      name: str = 'run') -> dict:
         if not isinstance(inputs, tuple):
             try:
-                inputs = literal_eval(inputs)
+                parsed = literal_eval(inputs)
             except Exception as exc:
                 raise ParseError(f'invalid tuple format: {inputs}') from exc
+            if not isinstance(parsed, tuple):
+                raise ParseError(f'invalid tuple format: {inputs}')
+            inputs = parsed
         if len(inputs) < len(self._api2required[name]):
             raise ParseError(
                 f'API takes {len(self._api2required[name])} required positional '
